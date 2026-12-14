@@ -19,7 +19,9 @@ def test_no_arguments_prints_help(capsys):
 
 def test_help_exits_zero(capsys):
     assert main(["--help"]) == 0
-    assert "usage: speckit-ac" in capsys.readouterr().out
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "usage: speckit-ac" in help_text
+    assert "--version show the installed speckit-ac version and exit" in help_text
 
 
 def test_unknown_argument_is_an_error(capsys):
