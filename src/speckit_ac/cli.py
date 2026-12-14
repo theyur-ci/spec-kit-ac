@@ -23,7 +23,10 @@ def build_parser() -> argparse.ArgumentParser:
         description="Install and manage the spec-kit AC (acceptance-test) extension in a .NET project. "
                     "Run it from the project root (the folder with .specify/).",
     )
-    parser.add_argument("--version", action="version", version=f"{PROG} {__version__}")
+    parser.add_argument(
+        "--version", action="version", version=f"{PROG} {__version__}",
+        help="show the installed speckit-ac version and exit",
+    )
     sub = parser.add_subparsers(dest="command", metavar="{" + ",".join(COMMANDS) + "}")
     for name, text in COMMANDS.items():
         sub.add_parser(name, help=text, description=text[0].upper() + text[1:] + ".")
