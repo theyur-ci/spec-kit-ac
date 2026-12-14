@@ -1,9 +1,10 @@
-"""Release files (step 9): the release helper, the three workflows, the changelog and the README pin.
+"""Release files (step 9): the release helper, the workflows, the changelog and the README pin.
 
 Stdlib only: the workflows are checked as text (full-line comments stripped first), not parsed as YAML.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 import re
@@ -191,47 +192,94 @@ def test_readme_pins_the_newest_release():
 
 def test_every_action_is_pinned_and_permissions_are_top_level():
     files = sorted(WORKFLOWS.glob("*.yml"))
-    assert [f.name for f in files] == ["ci.yml", "release.yml", "sonar.yml"]
+    assert [f.name for f in files] == ["ci.yml", "release.yml", "sonar-recovery.yml", "sonar.yml"]
     for path in files:
         text = code(path)
         uses = re.findall(r"^\s*(?:-\s+)?uses:\s*(\S+)\s*$", text, re.MULTILINE)
         assert uses, path.name
         for ref in uses:
-            assert re.fullmatch(r"[\w.-]+/[\w.-]+@v\d+(\.\d+\.\d+)?", ref), f"{path.name}: {ref}"
-        assert text.count("permissions:") == 1, f"{path.name}: permissions must be declared once, at the top"
+            version = r"v\d+(\.\d+\.\d+)?" if path.name == "release.yml" else "[0-9a-f]{40}"
+            assert re.fullmatch(r"[\w.-]+/[\w.-]+@" + version, ref), f"{path.name}: {ref}"
+        assert text.count("permissions:") == (2 if path.name.startswith("sonar") else 1)
         assert "\npermissions:\n" in text, path.name
         assert "write-all" not in text and "read-all" not in text
 
 
+@pytest.mark.parametrize("name", ["ci.yml", "sonar.yml", "sonar-recovery.yml"])
+def test_fork_boundaries(name):
+    text = code(WORKFLOWS / name)
+    access = {"contents": "read", "pull-requests": "read", "actions": "read"}
+    if name == "sonar-recovery.yml":
+        access["checks"] = "read"
+    assert permissions(text) == access
+    if name.startswith("sonar"):
+        prior, scan = text.split("\n  scan:\n")
+        assert "id-token" not in prior and "SONAR_TOKEN" not in prior
+        assert scan.count("id-token: write") == scan.count("SONAR_TOKEN:") == 1
+        assert "runs-on: ubuntu-24.04" in scan and "export-env: 'false'" in scan
+        assert "project-key: theyur_spec-kit-ac" in scan and "sonar-region: eu" in scan
+        assert scan.index("verify_coverage.py") < scan.index('isolated_scan.py" prepare') < scan.index(
+            "SonarSource/sonarqube-auth-action@") < scan.index('isolated_scan.py" scan')
+        assert "SONAR_TOKEN: ${{ steps.auth.outputs.sonar-token }}" in scan
+        assert text.count("name: Uploaded ${{ steps.upload.outputs.artifact-id }}") == 2
+    else:
+        assert "id-token" not in text
+    for forbidden in ("pull_request_target", "secrets.", "continue-on-error", "self-hosted",
+                      "actions/cache", "enable-cache: true", "persist-credentials", "actions/checkout"):
+        assert forbidden not in text
+    for tool in ["verify_handoff", "verify_run", "verify_coverage"] + (["isolated_scan"] if name.startswith("sonar") else []):
+        digest = hashlib.sha256((REPO / "tools" / (tool + ".py")).read_bytes()).hexdigest()
+        assert f'"{tool}": "{digest}"' in text
+    assert 'if hashlib.sha256(blob).hexdigest() != pin:' in text
+    assert text.index(f'"verify_run.py"), "{name}"], check=True)') < text.index("astral-sh/setup-uv@")
+    assert "enable-cache: false" in text
+    assert text.count("runs-on:") == text.count("runs-on: windows-latest") + int(name.startswith("sonar"))
+
+
 def test_ci_workflow():
     text = code(WORKFLOWS / "ci.yml")
-    assert block(text, "on") == ["push:", "branches: [master]", "pull_request:", "workflow_dispatch:"]
-    assert permissions(text) == {"contents": "read"}
-    assert block(text, "concurrency") == ["group: ci-${{ github.ref }}", "cancel-in-progress: true"]
+    assert block(text, "on")[:5] == ["push:", "branches: [master]", "pull_request:", "branches: [master]",
+                                 "workflow_dispatch:"]
+    assert block(text, "concurrency") == ["group: ci-${{ github.event_name }}-${{ github.ref }}", "cancel-in-progress: true"]
     assert "name: test (${{ matrix.python }})" in text
     assert "runs-on: windows-latest" in text
     assert 'python: ["3.11", "3.14"]' in text
     assert "fail-fast: false" in text
     assert "python-version: ${{ matrix.python }}" in text
+    assert "needs:" not in text and text.count("if:") == 1
+    assert "name: Validated PR" in text and "if: github.event_name == 'pull_request'" in text
+    assert "if:" not in text.split("      - uses: astral-sh/setup-uv")[1]
     assert "run: uv sync --locked" in text
     assert "run: uv run pytest -q --tb=short" in text
 
 
+def test_dedicated_recovery():
+    text = code(WORKFLOWS / "sonar-recovery.yml")
+    assert block(text, "on")[0] == "workflow_dispatch:"
+    assert not {"push:", "pull_request:"}.intersection(block(text, "on"))
+    assert "github.ref == 'refs/heads/master'" in text and "cancel-in-progress: false" in text
+    for field in ("incident", "controller", "reason", "run_id", "attempt", "number", "base", "head", "merge", "defect"):
+        assert field + ":" in block(text, "on")
+    assert "name: Primary disabled" in text
+
+
 def test_sonar_workflow_and_properties():
     text = code(WORKFLOWS / "sonar.yml")
-    assert block(text, "on") == ["push:", "branches: [master]", "pull_request:",
-                                 "types: [opened, synchronize, reopened]", "workflow_dispatch:"]
-    assert permissions(text) == {"contents": "read", "pull-requests": "read"}
-    assert "write" not in text
-    assert 'if [ -z "$SONAR_TOKEN" ]; then' in text
-    assert "SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}" in text
-    assert "fetch-depth: 0" in text
-    assert "uv run --with coverage coverage run -m pytest -q --tb=short" in text
-    assert "uv run --with coverage coverage xml -o coverage.xml" in text
-    assert "uses: SonarSource/sonarqube-scan-action@v8" in text
-    # Overrides are passed only when the repository variable is set; the defaults stay in the properties file.
-    assert "vars.SONAR_ORGANIZATION && format('-Dsonar.organization={0}', vars.SONAR_ORGANIZATION) || ''" in text
-    assert "vars.SONAR_PROJECT_KEY && format('-Dsonar.projectKey={0}', vars.SONAR_PROJECT_KEY) || ''" in text
+    assert block(text, "on") == ["push:", "branches: [master]", "pull_request:", "branches: [master]"]
+    assert "github.event.pull_request.head.repo.id == github.event.repository.id" in text
+    assert "vars." not in text
+    assert text.count("runs-on: windows-latest") == 2
+    coverage, rest = text.split("\n  verify:\n")
+    verify, scan = rest.split("\n  scan:\n")
+    assert "uv run --with coverage coverage run -m pytest -q --tb=short" in coverage
+    assert "uv run --with coverage coverage xml -o coverage.xml" in coverage
+    for job, dependency in [(verify, "coverage"), (scan, "verify")]:
+        assert "needs: " + dependency in job
+        assert job.index("*validate") < job.index("verify_coverage.py")
+        assert "needs." + dependency + ".outputs.digest" in job
+        assert "needs." + dependency + ".outputs.id" in job
+        assert "uv " not in job and "pytest" not in job
+    assert "needs.verify.outputs.report" in scan
 
     props = dict(line.split("=", 1) for line in code(REPO / "sonar-project.properties").splitlines() if "=" in line)
     assert props == {

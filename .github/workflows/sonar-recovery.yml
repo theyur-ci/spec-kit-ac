@@ -1,0 +1,192 @@
+name: Sonar recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      incident:
+        description: Owner incident ID (letters, numbers, hyphen or underscore)
+        type: string
+        required: true
+      controller:
+        description: Reviewed master SHA
+        type: string
+        required: true
+      reason:
+        description: Recovery reason
+        type: choice
+        required: true
+        options: [repair, failure, cancelled, unusable, suppressed]
+      run_id:
+        description: Original push run, PR CI run for repair, or prior repair scan for suppression
+        type: string
+        required: true
+      attempt:
+        description: Original run attempt
+        type: string
+        required: true
+      defect:
+        description: Specific evidence defect for an unusable green result
+        type: string
+      number:
+        description: Repair PR number
+        type: string
+      head:
+        description: Repair PR head SHA
+        type: string
+      base:
+        description: Repair PR base SHA
+        type: string
+      merge:
+        description: Repair PR merge SHA
+        type: string
+
+permissions:
+  checks: read
+  contents: read
+  pull-requests: read
+  actions: read
+
+concurrency:
+  group: sonar-recovery-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  coverage:
+    if: github.ref == 'refs/heads/master' && github.actor == 'theyur' && github.triggering_actor == 'theyur'
+    runs-on: windows-latest
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - &validate
+        name: Verify event, live revision and checkout
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: ${{ runner.os == 'Windows' && 'NUL' || '/dev/null' }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          @'
+          import hashlib, os, pathlib, re, subprocess, sys
+          sha = os.environ["GITHUB_SHA"]
+          if not re.fullmatch("[a-f0-9]{40}", sha):
+              sys.exit("Missing event revision")
+          subprocess.run(["git", "init", "--template="], check=True)
+          subprocess.run(["git", "fetch", "--no-tags", "--no-recurse-submodules",
+                          "https://github.com/theyur/spec-kit-ac.git", sha], check=True)
+          trusted = pathlib.Path(os.environ["RUNNER_TEMP"]) / "trusted"
+          trusted.mkdir()
+          pins = {
+              "isolated_scan": "3f6226ce7994e8ed881094a59143f1d16c48f87434e86f45a00a01533ad9291d",
+              "verify_handoff": "d7ad649aa5b78b555f921aefe9b78c1cb1783bffcf07ce76d97d4573c76b302a",
+              "verify_run": "9d1024e27f06890f739120674295713ca79541f5b054aeb5ce7d93e2cf3d43a3",
+              "verify_coverage": "df9c6f4e5fd84f1edf66cd07a62b9304dd7ea3f5d8a4fd1a36253e9977ceae74",
+          }
+          for name, pin in pins.items():
+              blob = subprocess.check_output(["git", "cat-file", "blob", f"{sha}:tools/{name}.py"])
+              if hashlib.sha256(blob).hexdigest() != pin:
+                  sys.exit("Verifier differs from reviewed pin")
+              (trusted / (name + ".py")).write_bytes(blob)
+          subprocess.run([sys.executable, "-I", str(trusted / "verify_run.py"), "sonar-recovery.yml"], check=True)
+          '@ | python -I -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          python-version: "3.14"
+          enable-cache: false
+      - name: Test with coverage
+        shell: bash
+        run: |
+          uv sync --locked
+          uv run --with coverage coverage run -m pytest -q --tb=short
+          uv run --with coverage coverage xml -o coverage.xml
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: coverage-${{ github.run_attempt }}
+          path: coverage.xml
+          if-no-files-found: error
+      - name: Uploaded ${{ steps.upload.outputs.artifact-id }} ${{ steps.upload.outputs.artifact-digest }}
+        run: Write-Output 'Upload recorded'
+
+  verify:
+    needs: coverage
+    runs-on: windows-latest
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+      report: ${{ steps.report.outputs.report_sha }}
+    steps:
+      - *validate
+      - id: report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          ARTIFACT_ID: ${{ needs.coverage.outputs.id }}
+          ARTIFACT_DIGEST: ${{ needs.coverage.outputs.digest }}
+          PRODUCER: coverage
+        shell: pwsh
+        run: python -I "$env:RUNNER_TEMP/trusted/verify_coverage.py"
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verify-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/coverage.xml
+          if-no-files-found: error
+      - name: Uploaded ${{ steps.upload.outputs.artifact-id }} ${{ steps.upload.outputs.artifact-digest }}
+        run: Write-Output 'Upload recorded'
+
+  scan:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      checks: read
+      contents: read
+      actions: read
+      pull-requests: read
+      id-token: write
+    steps:
+      - *validate
+      - id: report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          ARTIFACT_ID: ${{ needs.verify.outputs.id }}
+          ARTIFACT_DIGEST: ${{ needs.verify.outputs.digest }}
+          PRODUCER: verify
+          REPORT_SHA: ${{ needs.verify.outputs.report }}
+        shell: pwsh
+        run: python -I "$env:RUNNER_TEMP/trusted/verify_coverage.py"
+      - name: Recheck inputs before authentication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          REPORT_SHA: ${{ needs.verify.outputs.report }}
+        run: python -I "$RUNNER_TEMP/trusted/isolated_scan.py" prepare
+      - name: Authenticate for this project only
+        id: auth
+        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad
+        with:
+          sonar-region: eu
+          project-key: theyur_spec-kit-ac
+          export-env: 'false'
+      - name: Recheck and scan read-only sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          REPORT_SHA: ${{ needs.verify.outputs.report }}
+          AUTH_REGION: ${{ steps.auth.outputs.sonar-region }}
+          AUTH_PROJECT: ${{ steps.auth.outputs.project-key }}
+          AUTH_ORG: ${{ steps.auth.outputs.organization }}
+          SONAR_TOKEN: ${{ steps.auth.outputs.sonar-token }}
+        run: python -I "$RUNNER_TEMP/trusted/isolated_scan.py" scan
+      - name: Primary disabled ${{ inputs.incident }} ${{ inputs.number }} ${{ inputs.base }} ${{ inputs.head }}
+        if: inputs.reason == 'repair'
+        run: echo 'Keep primary disabled through the reviewed repair merge'
