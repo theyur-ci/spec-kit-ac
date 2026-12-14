@@ -1,19 +1,44 @@
-# Tests on Windows, the v1.0 target (DESIGN §2): CPython 3.11 (the floor) and 3.14 (the dev version).
-# The opt-in .NET suites (SPECKIT_AC_DOTNET_E2E=1) and the tests that need spec-kit's `specify` skip here.
-
 name: CI
 
 on:
   push:
     branches: [master]
   pull_request:
+    branches: [master]
   workflow_dispatch:
+    inputs:
+      incident:
+        description: Owner incident ID (letters, numbers, hyphen or underscore)
+        type: string
+        required: true
+      controller:
+        description: Reviewed master SHA
+        type: string
+        required: true
+      reason:
+        description: Recovery reason
+        type: choice
+        required: true
+        options: [failure, cancelled, unusable]
+      run_id:
+        description: Original CI master push run
+        type: string
+        required: true
+      attempt:
+        description: Original run attempt
+        type: string
+        required: true
+      defect:
+        description: Specific evidence defect for an unusable green result
+        type: string
 
 permissions:
   contents: read
+  pull-requests: read
+  actions: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -25,16 +50,47 @@ jobs:
       matrix:
         python: ["3.11", "3.14"]
     steps:
-      - uses: actions/checkout@v7
-
-      # setup-uv publishes no major tags (v10 does not exist), so the release is pinned in full.
-      - uses: astral-sh/setup-uv@v10.3.3
+      - name: Verify event, live revision and checkout
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: NUL
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          @'
+          import hashlib, os, pathlib, re, subprocess, sys
+          sha = os.environ["GITHUB_SHA"]
+          if not re.fullmatch("[a-f0-9]{40}", sha):
+              sys.exit("Missing event revision")
+          subprocess.run(["git", "init", "--template="], check=True)
+          subprocess.run(["git", "fetch", "--no-tags", "--no-recurse-submodules",
+                          "https://github.com/theyur/spec-kit-ac.git", sha], check=True)
+          trusted = pathlib.Path(os.environ["RUNNER_TEMP"]) / "trusted"
+          trusted.mkdir()
+          pins = {
+              "verify_handoff": "d7ad649aa5b78b555f921aefe9b78c1cb1783bffcf07ce76d97d4573c76b302a",
+              "verify_run": "9d1024e27f06890f739120674295713ca79541f5b054aeb5ce7d93e2cf3d43a3",
+              "verify_coverage": "df9c6f4e5fd84f1edf66cd07a62b9304dd7ea3f5d8a4fd1a36253e9977ceae74",
+          }
+          for name, pin in pins.items():
+              blob = subprocess.check_output(["git", "cat-file", "blob", f"{sha}:tools/{name}.py"])
+              if hashlib.sha256(blob).hexdigest() != pin:
+                  sys.exit("Verifier differs from reviewed pin")
+              (trusted / (name + ".py")).write_bytes(blob)
+          subprocess.run([sys.executable, "-I", str(trusted / "verify_run.py"), "ci.yml"], check=True)
+          '@ | python -I -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Validated PR ${{ github.event.number }} ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }} ${{ github.sha }}
+        if: github.event_name == 'pull_request'
+        run: Write-Output 'PR evidence recorded'
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
         with:
           python-version: ${{ matrix.python }}
-          enable-cache: true
-
+          enable-cache: false
       - name: Install
         run: uv sync --locked
-
       - name: Test
         run: uv run pytest -q --tb=short
